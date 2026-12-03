@@ -1,0 +1,46 @@
+# LM Studio virtual model for Inkling 2 Mini served by the InkSplash runtime.
+# The base is a tiny placeholder GGUF (Inkling's tokenizer + chat template, no real weights);
+# the inksplash runtime recognises it and starts InkSplash (speculative decoding) instead.
+model: inksplash/inkling-2-mini
+base:
+  - key: inksplash/inkling-2-mini-inksplash-gguf
+    sources:
+      - type: huggingface
+        user: inksplash
+        repo: Inkling-2-Mini-InkSplash-GGUF
+metadataOverrides:
+  domain: llm
+  architectures:
+    - inkling2
+  compatibilityTypes:
+    - gguf
+  paramsStrings:
+    - 26.4B
+  minMemoryUsageBytes: 24000000000
+  contextLengths:
+    - 65536
+  vision: false
+  reasoning: true
+  trainedForToolUse: true
+customFields:
+  - key: reasoningEffort
+    displayName: Reasoning Effort
+    description: Controls how much reasoning the model should perform (InkSplash default is medium).
+    type: select
+    defaultValue: medium
+    options:
+      - value: none
+        label: None
+      - value: minimal
+        label: Minimal
+      - value: low
+        label: Low
+      - value: medium
+        label: Medium
+      - value: high
+        label: High
+      - value: xhigh
+        label: Extra High
+    effects:
+      - type: setJinjaVariable
+        variable: reasoning_effort

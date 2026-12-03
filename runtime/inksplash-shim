@@ -1,0 +1,331 @@
+#!/usr/bin/python3 -I
+"""LM Studio engine-protocol executable for the InkSplash runtime.
+
+LM Studio (0.4, `useLlamaCppEngineProtocolRuntime3`) starts the runtime's executable like
+llama-server:  --model GGUF --host 127.0.0.1 --port P --api-key K --ctx-size N ... and then polls
+GET /health (503 while loading, 200 when ready), reads GET /props and sends OpenAI-style
+POST /v1/chat/completions. It unloads with SIGTERM.
+
+* Any model whose file name does NOT end in `.inksplash.gguf`: exec the stock llama-server in this
+  folder with the same arguments (byte-for-byte the stock runtime; no proxy, no overhead).
+* The placeholder `*.inksplash.gguf`: start
+    1. a tiny CPU-only llama-server on the placeholder (Inkling's tokenizer and chat template), which
+       answers /props, /tokenize, /detokenize, /apply-template, /slots, and
+    2. InkSplash's serve.py (config: inksplash-config.json next to this file),
+  then serve the engine protocol on --port: /health reflects both, chat completions go to InkSplash
+  (SSE re-framed as chunked so the connection ends cleanly after [DONE]), everything else goes to
+  the metadata server. SIGTERM / parent death -> kill both process groups, exit.
+"""
+import http.client, json, os, signal, socket, subprocess, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SELF = os.path.realpath(__file__)
+
+if len(sys.argv) > 2 and sys.argv[1] == "--inksplash-guard":
+    # Guard: run CMD in this process group. If the shim (our parent) disappears, even by SIGKILL,
+    # terminate the whole group so InkSplash never outlives LM Studio's engine process.
+    parent = os.getppid()
+    child = subprocess.Popen(sys.argv[2:])
+
+    def stop(*_):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            os.killpg(0, signal.SIGTERM)
+        except Exception:
+            pass
+        try:
+            child.wait(timeout=15)
+        except Exception:
+            os.killpg(0, signal.SIGKILL)
+        os._exit(0)
+
+    for sg in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sg, stop)
+    while child.poll() is None:
+        if os.getppid() != parent:
+            stop()
+        time.sleep(0.5)
+    os._exit(child.returncode if child.returncode >= 0 else 1)
+REAL = os.path.join(HERE, "llama-server")
+argv = sys.argv[1:]
+
+
+def arg(name, default=None):
+    for i, a in enumerate(argv):
+        if a == name and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith(name + "="):
+            return a.split("=", 1)[1]
+    return default
+
+
+model = arg("--model") or arg("-m") or ""
+if not model.endswith(".inksplash.gguf"):
+    os.execv(REAL, [REAL] + argv)  # every other model: the stock llama-server, untouched
+
+CFG = json.load(open(os.path.join(HERE, "inksplash-config.json")))
+HOST, PORT = arg("--host", "127.0.0.1"), int(arg("--port", "8080"))
+API_KEY = arg("--api-key")
+ctx_req = int(arg("--ctx-size", str(CFG.get("max_context", 65536))))
+CTX = max(int(CFG.get("min_context", 8192)), min(ctx_req, int(CFG.get("max_context", 65536))))
+LOGDIR = CFG.get("log_dir") or os.path.join(HERE, "logs")
+os.makedirs(LOGDIR, exist_ok=True)
+STAMP = time.strftime("%Y%m%d-%H%M%S")
+SHIMLOG = open(os.path.join(LOGDIR, f"shim-{STAMP}-{os.getpid()}.log"), "a", buffering=1)
+T0 = time.time()
+
+
+def log(msg):
+    SHIMLOG.write(f"{time.time() - T0:9.3f} {msg}\n")
+
+
+def free_port():
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
+
+
+def fail(msg):
+    log("FATAL " + msg)
+    sys.stderr.write(f"LMSTUDIO_STARTUP_ERROR: InkSplash: {msg}\n"); sys.stderr.flush()
+    shutdown(1)
+
+
+log(f"argv {[a if argv[i - 1] != '--api-key' else '<key>' for i, a in enumerate(argv)]}")
+log(f"ctx requested {ctx_req} -> InkSplash --context {CTX}")
+
+# 1. metadata llama-server on the placeholder: same arguments, CPU only, one slot, private port
+META_PORT, INK_PORT = free_port(), free_port()
+meta_argv = list(argv)
+def setopt(lst, name, value):
+    if name in lst:
+        lst[lst.index(name) + 1] = value
+    else:
+        lst += [name, value]
+setopt(meta_argv, "--port", str(META_PORT))
+if os.path.exists(model + ".meta"):  # the indexed placeholder has no tensors; its .meta twin has them
+    setopt(meta_argv, "--model", model + ".meta")
+setopt(meta_argv, "--n-gpu-layers", "0")
+setopt(meta_argv, "--parallel", "1")
+setopt(meta_argv, "--ctx-size", str(CTX))
+meta_argv = [a for a in meta_argv if a != "--mlock"]
+meta_log = open(os.path.join(LOGDIR, f"meta-llama-server-{STAMP}.log"), "ab")
+CHILDREN = []
+meta = subprocess.Popen([sys.executable, "-I", SELF, "--inksplash-guard", REAL] + meta_argv, stdin=subprocess.DEVNULL, stdout=meta_log, stderr=meta_log,
+                        cwd=HERE, start_new_session=True)
+CHILDREN.append(meta)
+
+# 2. InkSplash serve.py
+env = dict(os.environ)
+env.update(CFG.get("env", {}))
+cmd = [c.format(port=INK_PORT, context=CTX, log_dir=LOGDIR, stamp=STAMP) for c in CFG["command"]]
+log(f"inksplash cmd {cmd}")
+ink_log = open(os.path.join(LOGDIR, f"inksplash-{STAMP}.log"), "ab")
+ink = subprocess.Popen([sys.executable, "-I", SELF, "--inksplash-guard"] + cmd, cwd=CFG.get("cwd") or None, env=env, stdin=subprocess.DEVNULL,
+                       stdout=ink_log, stderr=subprocess.STDOUT, start_new_session=True)
+CHILDREN.append(ink)
+log(f"pids meta={meta.pid} inksplash={ink.pid}")
+
+STATE = {"ready": False, "stopping": False}
+
+
+def shutdown(code=0, *_):
+    if STATE["stopping"]:
+        return
+    STATE["stopping"] = True
+    log(f"shutdown({code})")
+    for p in CHILDREN:
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+        except Exception:
+            pass
+    deadline = time.time() + float(CFG.get("kill_timeout_s", 10))
+    for p in CHILDREN:
+        try:
+            p.wait(timeout=max(0.1, deadline - time.time()))
+        except Exception:
+            try:
+                os.killpg(p.pid, signal.SIGKILL); log(f"SIGKILL {p.pid}")
+            except Exception:
+                pass
+    log("children stopped")
+    os._exit(code)
+
+
+signal.signal(signal.SIGTERM, lambda *_: shutdown(0))
+signal.signal(signal.SIGINT, lambda *_: shutdown(0))
+signal.signal(signal.SIGHUP, lambda *_: shutdown(0))
+
+
+def probe(port, path):
+    try:
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+        c.request("GET", path, headers={"Authorization": f"Bearer {API_KEY}"} if API_KEY else {})
+        r = c.getresponse(); r.read(); c.close()
+        return r.status == 200
+    except Exception:
+        return False
+
+
+def watchdog():
+    parent = os.getppid()
+    startup_deadline = time.time() + float(CFG.get("startup_timeout_s", 600))
+    while not STATE["stopping"]:
+        if os.getppid() != parent:
+            log("parent gone"); shutdown(0)
+        for p, name in ((meta, "metadata llama-server"), (ink, "InkSplash serve.py")):
+            if p.poll() is not None:
+                tail = ""
+                if p is ink:
+                    try:
+                        tail = open(ink_log.name, "rb").read()[-600:].decode("utf-8", "replace")
+                    except Exception:
+                        pass
+                fail(f"{name} exited with code {p.returncode}. {tail}")
+        if not STATE["ready"]:
+            if probe(META_PORT, "/health") and probe(INK_PORT, "/v1/models"):
+                STATE["ready"] = True; log("ready")
+            elif time.time() > startup_deadline:
+                fail("startup timed out")
+        time.sleep(0.25)
+
+
+threading.Thread(target=watchdog, daemon=True).start()
+
+CHAT = ("/v1/chat/completions", "/chat/completions")
+UNSUPPORTED = ("/completion", "/completions", "/v1/completions", "/infill", "/embedding", "/embeddings",
+               "/v1/embeddings", "/rerank", "/v1/rerank", "/reranking")
+DROP = {"return_progress", "min_p", "repeat_penalty", "repeat_last_n", "typical_p", "mirostat", "mirostat_tau",
+        "mirostat_eta", "n_probs", "cache_prompt", "id_slot", "samplers", "dry_multiplier", "dry_base",
+        "dry_allowed_length", "dry_penalty_last_n", "xtc_probability", "xtc_threshold", "n_keep", "grammar",
+        "json_schema", "logit_bias", "chat_template_kwargs", "timings_per_token", "post_sampling_probs"}
+
+
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_):
+        pass
+
+    def _json(self, code, obj, close=False):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        if close:
+            self.send_header("Connection", "close"); self.close_connection = True
+        self.end_headers(); self.wfile.write(data)
+
+    def _auth(self):
+        if API_KEY and self.headers.get("Authorization", "") != f"Bearer {API_KEY}":
+            self._json(401, {"error": {"message": "Invalid API Key", "type": "authentication_error", "code": 401}})
+            return False
+        return True
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(n) if n else b""
+
+    def do_GET(self):
+        self._route("GET")
+
+    def do_POST(self):
+        self._route("POST")
+
+    def _route(self, method):
+        path = self.path.split("?")[0].rstrip("/") or "/"
+        if path == "/health":
+            if STATE["ready"]:
+                return self._json(200, {"status": "ok"})
+            return self._json(503, {"error": {"message": "Loading model", "type": "unavailable_error", "code": 503}}, close=True)
+        if not self._auth():
+            return
+        body = self._body() if method == "POST" else b""
+        if not STATE["ready"]:
+            return self._json(503, {"error": {"message": "Loading model", "type": "unavailable_error", "code": 503}})
+        if method == "POST" and path in CHAT:
+            return self._chat(body)
+        if path in UNSUPPORTED:
+            return self._json(501, {"error": {"message": f"{path} is not supported by the InkSplash runtime (chat completions only)",
+                                              "type": "not_supported_error", "code": 501}})
+        self._forward(method, META_PORT, self.path, body)
+
+    def _forward(self, method, port, path, body):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
+        hdrs = {"Content-Type": self.headers.get("Content-Type", "application/json")}
+        if API_KEY:
+            hdrs["Authorization"] = f"Bearer {API_KEY}"
+        c.request(method, path, body=body or None, headers=hdrs)
+        r = c.getresponse(); data = r.read(); c.close()
+        self.send_response(r.status)
+        self.send_header("Content-Type", r.getheader("Content-Type", "application/json"))
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers(); self.wfile.write(data)
+
+    def _chat(self, raw):
+        try:
+            body = json.loads(raw or b"{}")
+        except ValueError:
+            return self._json(400, {"error": {"message": "invalid JSON"}})
+        log("chat request fields " + json.dumps({k: v for k, v in body.items() if k not in ("messages", "tools")})[:2000])
+        for k in list(body):
+            if k in DROP:
+                body.pop(k)
+        kw = (json.loads(raw or b"{}").get("chat_template_kwargs") or {})
+        if "reasoning_effort" not in body and kw.get("reasoning_effort"):
+            body["reasoning_effort"] = kw["reasoning_effort"]
+        stream = bool(body.get("stream"))
+        t0 = time.time()
+        c = http.client.HTTPConnection("127.0.0.1", INK_PORT, timeout=3600)
+        data = json.dumps(body).encode()
+        c.request("POST", "/v1/chat/completions", body=data,
+                  headers={"Content-Type": "application/json", "Content-Length": str(len(data))})
+        r = c.getresponse()
+        if not stream or r.status != 200:
+            out = r.read(); c.close()
+            self.send_response(r.status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers(); self.wfile.write(out)
+            log(f"chat non-stream status={r.status} {time.time() - t0:.2f}s")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+
+        def chunk(b):
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(b), b)); self.wfile.flush()
+
+        n = 0
+        # serve.py writes raw SSE with no length and never closes: read line by line, stop at [DONE]
+        while True:
+            line = r.fp.readline()
+            if not line:
+                break
+            if line.strip() == b"":
+                continue
+            chunk(line.rstrip(b"\r\n") + b"\n\n")
+            n += 1
+            if line.strip() == b"data: [DONE]":
+                break
+        try:
+            c.sock.close()
+        except Exception:
+            pass
+        self.wfile.write(b"0\r\n\r\n"); self.wfile.flush()
+        log(f"chat stream events={n} {time.time() - t0:.2f}s")
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+try:
+    srv = Server((HOST, PORT), H)
+except OSError as e:
+    fail(f"cannot listen on {HOST}:{PORT}: {e}")
+log(f"listening on {HOST}:{PORT} (meta {META_PORT}, inksplash {INK_PORT})")
+srv.serve_forever()

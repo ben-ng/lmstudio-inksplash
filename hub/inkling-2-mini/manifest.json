@@ -1,0 +1,14 @@
+{
+  "type": "model",
+  "owner": "inksplash",
+  "name": "inkling-2-mini",
+  "dependencies": [
+    {
+      "type": "model",
+      "purpose": "baseModel",
+      "modelKeys": ["inksplash/inkling-2-mini-inksplash-gguf"],
+      "sources": [{"type": "huggingface", "user": "inksplash", "repo": "Inkling-2-Mini-InkSplash-GGUF"}]
+    }
+  ],
+  "revision": 1
+}
